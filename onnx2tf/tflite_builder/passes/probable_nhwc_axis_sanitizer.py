@@ -73,6 +73,75 @@ def sanitize_probable_nhwc_axis_sensitive_ops(model_ir: ModelIR) -> Dict[str, in
             new_inputs=[clone_name] + [str(v) for v in list(op.inputs[1:])],
         )
 
+    _LAYOUT_PRESERVING_UNARY_OPS = {
+        "DEQUANTIZE",
+        "QUANTIZE",
+        "CAST",
+        "ROUND",
+        "FLOOR",
+        "CEIL",
+        "ABS",
+        "NEG",
+        "EXP",
+        "LOG",
+        "SQRT",
+        "RSQRT",
+        "RELU",
+        "RELU6",
+        "RELU_0_TO_1",
+        "LOGISTIC",
+        "TANH",
+        "HARD_SWISH",
+        "LEAKY_RELU",
+        "ELU",
+        "IDENTITY",
+    }
+    _SCALAR_CONST_BINARY_OPS = {
+        "ADD",
+        "SUB",
+        "MUL",
+        "DIV",
+        "MAXIMUM",
+        "MINIMUM",
+        "POW",
+    }
+
+    def _has_explicit_nchw_producer(tensor_name: str, producer_map: Dict[str, int]) -> bool:
+        cur = str(tensor_name)
+        visited = set()
+        while cur not in visited:
+            visited.add(cur)
+            if str(public_layout_map.get(cur, "")).upper() == "NCHW":
+                return True
+            producer_idx = producer_map.get(cur, None)
+            if producer_idx is None:
+                return False
+            producer_op = model_ir.operators[int(producer_idx)]
+            producer_type = str(producer_op.op_type)
+            if (
+                producer_type == "TRANSPOSE"
+                and _read_transpose_perm(model_ir, producer_op) == [0, 3, 1, 2]
+            ):
+                return True
+            if producer_type in _LAYOUT_PRESERVING_UNARY_OPS and len(producer_op.inputs) == 1:
+                cur = str(producer_op.inputs[0])
+                continue
+            if producer_type in _SCALAR_CONST_BINARY_OPS and len(producer_op.inputs) == 2:
+                in0 = str(producer_op.inputs[0])
+                in1 = str(producer_op.inputs[1])
+                t0 = model_ir.tensors.get(in0, None)
+                t1 = model_ir.tensors.get(in1, None)
+                t0_is_scalar = t0 is not None and t0.data is not None and int(np.asarray(t0.data).size) == 1
+                t1_is_scalar = t1 is not None and t1.data is not None and int(np.asarray(t1.data).size) == 1
+                if t1_is_scalar and not t0_is_scalar:
+                    cur = in0
+                    continue
+                if t0_is_scalar and not t1_is_scalar:
+                    cur = in1
+                    continue
+            return False
+        return False
+
     while True:
         changed = False
         consumers = _build_tensor_consumer_map(model_ir)
@@ -110,18 +179,10 @@ def sanitize_probable_nhwc_axis_sensitive_ops(model_ir: ModelIR) -> Dict[str, in
                 axis = int(op.options.get("axis", -1))
                 input_tensors = [model_ir.tensors.get(str(name), None) for name in list(op.inputs)]
                 output_name = str(op.outputs[0]) if len(op.outputs) == 1 else ""
-                has_explicit_nchw_input = False
-                for input_name in op.inputs:
-                    producer_idx = producers.get(str(input_name), None)
-                    if producer_idx is None:
-                        continue
-                    producer_op = model_ir.operators[int(producer_idx)]
-                    if (
-                        str(producer_op.op_type) == "TRANSPOSE"
-                        and _read_transpose_perm(model_ir, producer_op) == [0, 3, 1, 2]
-                    ):
-                        has_explicit_nchw_input = True
-                        break
+                has_explicit_nchw_input = any(
+                    _has_explicit_nchw_producer(str(input_name), producers)
+                    for input_name in op.inputs
+                )
                 if (
                     axis == 1
                     and str(public_layout_map.get(output_name, "")).upper() != "NCHW"
