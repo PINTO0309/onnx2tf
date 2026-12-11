@@ -98,6 +98,39 @@ def _optimize_leading_input_transpose_passthrough_chains(
             if pre_output_name in model_outputs:
                 continue
 
+            pre_input_tensor = model_ir.tensors.get(pre_input_name, None)
+            pre_output_tensor = model_ir.tensors.get(pre_output_name, None)
+            if (
+                pre_input_tensor is not None
+                and not _is_per_tensor_quantization(pre_input_tensor.quantization)
+            ):
+                continue
+            if (
+                pre_output_tensor is not None
+                and not _is_per_tensor_quantization(pre_output_tensor.quantization)
+            ):
+                continue
+            if (
+                pre_input_tensor is not None
+                and pre_output_tensor is not None
+                and pre_input_tensor.quantization is not None
+                and pre_output_tensor.quantization is not None
+            ):
+                in_q = pre_input_tensor.quantization
+                out_q = pre_output_tensor.quantization
+                if not (
+                    int(in_q.quantized_dimension) == int(out_q.quantized_dimension)
+                    and np.array_equal(
+                        np.asarray(in_q.scale, dtype=np.float64),
+                        np.asarray(out_q.scale, dtype=np.float64),
+                    )
+                    and np.array_equal(
+                        np.asarray(in_q.zero_point, dtype=np.int64),
+                        np.asarray(out_q.zero_point, dtype=np.int64),
+                    )
+                ):
+                    continue
+
             # Build a strict linear passthrough chain.
             chain_indices: List[int] = []
             chain_ops: List[OperatorIR] = []
@@ -243,6 +276,16 @@ def _optimize_leading_input_transpose_passthrough_chains(
                 )
             else:
                 continue
+
+            if (
+                pre_input_tensor is not None
+                and pre_output_tensor is not None
+                and pre_input_tensor.quantization is None
+                and pre_output_tensor.quantization is not None
+            ):
+                pre_input_tensor.quantization = _clone_quantization(
+                    pre_output_tensor.quantization
+                )
 
             # Permute non-scalar side constants that carry NCX axis order.
             chain_index_set = set(int(v) for v in chain_indices)
