@@ -989,8 +989,7 @@ def _quantize_float_constant_with_qparams(
 def _quantize_weight_tensor(
     *,
     tensor: TensorIR,
-    quant_type: str,
-    quantized_dimension: int,
+    quantized_dimension: int | None,
     calibration_method: str,
     calibration_percentile: float,
     scale_floor: float,
@@ -1000,7 +999,7 @@ def _quantize_weight_tensor(
         raise StrictFullIntegerQuantizationError(
             f"Weight tensor must be constant for strict full integer quantization: {tensor.name}"
         )
-    if quant_type == "per-channel" and int(tensor.data.ndim) >= 2:
+    if quantized_dimension is not None and int(tensor.data.ndim) >= 2:
         q_data, scales = _symmetric_int8_quantize_per_channel(
             np.asarray(tensor.data, dtype=np.float32),
             axis=int(quantized_dimension),
@@ -1074,13 +1073,12 @@ def _quantize_bias_tensor(
     )
 
 
-def _kernel_weight_quant_axis_for_strict(op_type: str, tensor: TensorIR) -> int:
+def _kernel_weight_quant_axis_for_strict(op_type: str, tensor: TensorIR, quant_type: str) -> int | None:
+    # LiteRT's integer BATCH_MATMUL uses one output multiplier for the entire RHS.
+    if quant_type == "per-tensor" or op_type == "BATCH_MATMUL":
+        return None
     if op_type == "DEPTHWISE_CONV_2D":
         return max(0, len(tensor.shape) - 1)
-    if op_type in {"CONV_2D", "FULLY_CONNECTED", "TRANSPOSE_CONV"}:
-        return 0
-    if op_type == "BATCH_MATMUL":
-        return 0
     return 0
 
 
@@ -1552,6 +1550,32 @@ def _build_strict_full_integer_model_ir(
                 qparams=external_qparams,
             )
 
+    # Quantization replaces constant data in place. Build each incompatible
+    # variant from the original float values and reuse it for matching consumers.
+    kernel_variants: dict[str, dict[str | tuple[str, float], TensorIR]] = {}
+
+    def kernel_constant(op_idx: int, input_idx: int, key: str | tuple[str, float]) -> tuple[TensorIR, bool]:
+        op = clone.operators[op_idx]
+        name = str(op.inputs[input_idx])
+        variants = kernel_variants.setdefault(name, {})
+        fresh = key not in variants
+        if fresh:
+            tensor = clone.tensors[name]
+            if variants:
+                original = model_ir.tensors[name]
+                tensor = clone_tensor_ir(
+                    original, dtype=original.dtype, data=original.data, normalize_layouts=False, copy_data=False,
+                )
+                tensor.name = _make_unique_tensor_name(f"{name}_{op.op_type}", clone.tensors)
+                clone.tensors[tensor.name] = tensor
+            variants[key] = tensor
+        tensor = variants[key]
+        if tensor.name != name:
+            inputs = list(op.inputs)
+            inputs[input_idx] = tensor.name
+            require_graph_index().replace_operator_inputs(op_idx, inputs)
+        return tensor, fresh
+
     for op_idx, op in enumerate(clone.operators):
         op_type = str(op.op_type)
         if op_type not in _STRICT_FULL_INTEGER_SUPPORTED_OPS:
@@ -1649,24 +1673,30 @@ def _build_strict_full_integer_model_ir(
                 raise StrictFullIntegerQuantizationError(
                     f"{op_type} input tensor is missing qparams: {op.inputs[activation_input_idx]}"
                 )
-            weight_tensor = clone.tensors[str(op.inputs[weight_input_idx])]
-            weight_qparams = _quantize_weight_tensor(
-                tensor=weight_tensor,
-                quant_type=quant_type,
-                quantized_dimension=_kernel_weight_quant_axis_for_strict(op_type, weight_tensor),
-                calibration_method=str(controls["calibration_method"]),
-                calibration_percentile=float(controls["calibration_percentile"]),
-                scale_floor=float(controls["scale_floor"]),
-                reporter=reporter,
-            )
+            # LiteRT 2.4.1's XNNPACK delegate can reject a weight shared by
+            # BATCH_MATMUL and FULLY_CONNECTED even with a single scale.
+            weight_tensor, new_weight = kernel_constant(op_idx, weight_input_idx, op_type)
+            if new_weight:
+                _quantize_weight_tensor(
+                    tensor=weight_tensor,
+                    quantized_dimension=_kernel_weight_quant_axis_for_strict(op_type, weight_tensor, quant_type),
+                    calibration_method=str(controls["calibration_method"]),
+                    calibration_percentile=float(controls["calibration_percentile"]),
+                    scale_floor=float(controls["scale_floor"]),
+                    reporter=reporter,
+                )
             bias_input_idx = 3 if op_type == "TRANSPOSE_CONV" else 2
-            if len(op.inputs) > bias_input_idx and str(op.inputs[bias_input_idx]) != "":
-                bias_tensor = clone.tensors.get(str(op.inputs[bias_input_idx]), None)
-                if bias_tensor is not None and bias_tensor.data is not None:
+            bias_name = str(op.inputs[bias_input_idx]) if len(op.inputs) > bias_input_idx else ""
+            if bias_name and clone.tensors[bias_name].data is not None:
+                # Bias scales are input_scale * weight_scales.
+                bias_key = (weight_tensor.name, float(input_tensor.quantization.scale[0]))
+                bias_tensor, new_bias = kernel_constant(op_idx, bias_input_idx, bias_key)
+                if new_bias:
+                    assert isinstance(weight_tensor.quantization, QuantParamIR)
                     _quantize_bias_tensor(
                         tensor=bias_tensor,
                         input_qparams=input_tensor.quantization,
-                        weight_qparams=weight_qparams,
+                        weight_qparams=weight_tensor.quantization,
                         reporter=reporter,
                     )
         elif op_type in _STRICT_FULL_INTEGER_SAME_QPARAM_INDICES and len(op.outputs) > 0:
