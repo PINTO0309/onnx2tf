@@ -1,9 +1,12 @@
+import json
 import os
 import tempfile
 
 import numpy as np
 import pytest
+from onnx import TensorProto, helper, numpy_helper
 
+from onnx2tf.tflite_builder import export_tflite_model_flatbuffer_direct
 from onnx2tf.tflite_builder.ir import ModelIR, OperatorIR, TensorIR
 from onnx2tf.tflite_builder.model_writer import write_model_file
 from onnx2tf.tflite_builder.quantization import (
@@ -11,12 +14,12 @@ from onnx2tf.tflite_builder.quantization import (
     TensorCalibrationRange,
     activation_qparams_from_range,
     build_full_integer_quantized_model_ir,
+    build_full_integer_quantized_with_int16_act_model_ir,
     fixed_activation_qparams_for_op,
     load_calibration_samples,
     strict_int16_activation_skip_reasons,
 )
 from onnx2tf.tflite_builder.schema_loader import load_schema_module
-
 
 Interpreter = pytest.importorskip("ai_edge_litert.interpreter").Interpreter
 
@@ -138,11 +141,170 @@ def test_strict_full_integer_builder_quantizes_fc_softmax_ir() -> None:
     assert quantized.tensors["x"].quantization.scale == [1.0]
     assert quantized.tensors["x"].quantization.zero_point == [0]
     assert quantized.tensors["w"].dtype == "INT8"
+    assert len(quantized.tensors["w"].quantization.scale) == 3
     assert quantized.tensors["b"].dtype == "INT32"
     assert quantized.tensors["prob"].dtype == "UINT8"
     assert quantized.tensors["prob"].quantization is not None
     assert quantized.tensors["prob"].quantization.scale == [1.0 / 256.0]
     assert quantized.tensors["prob"].quantization.zero_point == [0]
+
+
+def _export_batch_matmul(tmp_path, quant_type):
+    w = np.asarray([[1.0, -2.0, 3.0], [0.0, 2.0, -4.0]], dtype=np.float32)
+    model = helper.make_model(
+        helper.make_graph(
+            [helper.make_node("MatMul", ["x", "w"], ["y"])],
+            "matmul",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 2])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 3])],
+            [numpy_helper.from_array(w, "w")],
+        ),
+        opset_imports=[helper.make_opsetid("", 19)],
+        ir_version=9,
+    )
+    data_path = tmp_path / "x.npy"
+    np.save(data_path, np.asarray([[1.0, 2.0]], dtype=np.float32))
+    return export_tflite_model_flatbuffer_direct(
+        onnx_graph=model,
+        output_folder_path=str(tmp_path),
+        output_file_name="matmul",
+        output_integer_quantized_tflite=True,
+        custom_input_op_name_np_data_path=[["x", str(data_path), [0.0], [1.0]]],
+        quant_type=quant_type,
+        flatbuffer_direct_show_progress=False,
+    )
+
+
+@pytest.mark.parametrize("quant_type", ["per-channel", "per-tensor"])
+def test_integer_batch_matmul_exports_match_float_product(tmp_path, monkeypatch, quant_type) -> None:
+    allocate = Interpreter.allocate_tensors
+    rejected = []
+
+    def track_allocation(interpreter):
+        try:
+            return allocate(interpreter)
+        except RuntimeError as error:
+            rejected.append(str(error))
+            raise
+
+    monkeypatch.setattr(Interpreter, "allocate_tensors", track_allocation)
+    outputs = _export_batch_matmul(tmp_path, quant_type)
+    variants = ["integer_quant", "full_integer_quant"]
+    int16_variants = ["integer_quant_with_int16_act", "full_integer_quant_with_int16_act"]
+    if rejected:
+        assert "lhs_data->type == rhs_data->type" in rejected[0]
+        assert outputs["int16_activation_quantization_skipped"]
+        with open(outputs["strict_integer_quant_calibration_report_path"], encoding="utf-8") as file:
+            report = json.load(file)
+        for variant in int16_variants:
+            assert f"{variant}_tflite_path" not in outputs
+            assert report["variants"][variant]["skipped"]
+            assert "BATCH_MATMUL" in report["variants"][variant]["skip_reasons"][0]
+        assert not list(tmp_path.glob("*.tmp"))
+    else:
+        assert not outputs.get("int16_activation_quantization_skipped")
+        variants.extend(int16_variants)
+
+    for variant in variants:
+        interpreter = Interpreter(model_path=outputs[f"{variant}_tflite_path"], num_threads=1)
+        interpreter.allocate_tensors()
+        inp = interpreter.get_input_details()[0]
+        out = interpreter.get_output_details()[0]
+        x = np.asarray([[1.0, 2.0]], dtype=np.float32)
+        if variant.startswith("full_"):
+            assert inp["dtype"] == out["dtype"] == (np.int16 if variant in int16_variants else np.int8)
+            x = _quantize_input_array(x, inp)
+        interpreter.set_tensor(inp["index"], x)
+        interpreter.invoke()
+        result = interpreter.get_tensor(out["index"])
+        if variant.startswith("full_"):
+            scale, zero_point = out["quantization"]
+            result = (result.astype(np.float32) - zero_point) * scale
+        np.testing.assert_allclose(result, [[1.0, 2.0, -5.0]], rtol=0, atol=0.08)
+        weight = next(t for t in interpreter.get_tensor_details() if t["name"] == "w")
+        assert weight["dtype"] == np.int8
+        assert len(weight["quantization_parameters"]["scales"]) == 1
+
+
+def test_batch_matmul_propagates_other_int16_validation_errors(tmp_path, monkeypatch) -> None:
+    allocate = Interpreter.allocate_tensors
+
+    def fail_on_int16(interpreter):
+        if any(t["dtype"] == np.int16 for t in interpreter.get_tensor_details()):
+            raise RuntimeError("batch_matmul.cc:376 incompatible dimensions. Node number 1 (BATCH_MATMUL) failed to prepare.")
+        return allocate(interpreter)
+
+    monkeypatch.setattr(Interpreter, "allocate_tensors", fail_on_int16)
+    with pytest.raises(StrictFullIntegerQuantizationError, match="incompatible dimensions"):
+        _export_batch_matmul(tmp_path, "per-channel")
+
+
+@pytest.mark.parametrize("fc_first", [False, True])
+@pytest.mark.parametrize("quant_type", ["per-channel", "per-tensor"])
+def test_batch_matmul_reuses_shared_weights_without_changing_fc_scales(fc_first, quant_type) -> None:
+    w = np.asarray([[1.0, -2.0], [0.0, 4.0]], dtype=np.float32)
+    fc = OperatorIR("FULLY_CONNECTED", ["x", "w"], ["fc"])
+    products = [
+        OperatorIR("BATCH_MATMUL", ["x", "w"], ["a"]),
+        OperatorIR("BATCH_MATMUL", ["a", "w"], ["b"]),
+    ]
+    model_ir = ModelIR(
+        name="shared_matmul",
+        inputs=["x"],
+        outputs=["fc", "b"],
+        tensors={name: TensorIR(name, "FLOAT32", [1, 2]) for name in ("x", "a", "b", "fc")},
+        operators=[fc, *products] if fc_first else [*products, fc],
+    )
+    model_ir.tensors["w"] = TensorIR("w", "FLOAT32", [2, 2], data=w)
+    quantized = build_full_integer_quantized_model_ir(
+        model_ir,
+        quant_type=quant_type,
+        calibration_ranges=_calibration_ranges_for_float_activations(model_ir),
+    )
+
+    fc_weight = next(op.inputs[1] for op in quantized.operators if op.op_type == "FULLY_CONNECTED")
+    matmul_weights = [op.inputs[1] for op in quantized.operators if op.op_type == "BATCH_MATMUL"]
+    _assert_litert_allocates(quantized)
+    assert matmul_weights[0] == matmul_weights[1]
+    assert fc_weight != matmul_weights[0]
+    np.testing.assert_allclose(quantized.tensors[matmul_weights[0]].quantization.scale, [4 / 127])
+    if quant_type == "per-channel":
+        np.testing.assert_allclose(quantized.tensors[fc_weight].quantization.scale, [2 / 127, 4 / 127])
+    else:
+        np.testing.assert_allclose(quantized.tensors[fc_weight].quantization.scale, [4 / 127])
+
+
+@pytest.mark.parametrize("quant_type", ["per-channel", "per-tensor"])
+def test_shared_fc_bias_uses_matching_input_and_weight_scales(quant_type) -> None:
+    original_bias = np.asarray([0.25, -0.5], dtype=np.float32)
+    weights = np.asarray([[0.5, -1.0], [0.0, 2.0]], dtype=np.float32)
+    model = ModelIR(
+        name="shared_bias",
+        inputs=["x", "y"],
+        outputs=["a", "b", "c", "d"],
+        tensors={name: TensorIR(name, "FLOAT32", [1, 2]) for name in ("x", "y", "a", "b", "c", "d")},
+        operators=[
+            OperatorIR("FULLY_CONNECTED", [x, w, "bias"], [out])
+            for x, w, out in [("x", "w", "a"), ("y", "w", "b"), ("x", "v", "c"), ("x", "w", "d")]
+        ],
+    )
+    model.tensors["w"] = TensorIR("w", "FLOAT32", [2, 2], data=weights)
+    model.tensors["v"] = TensorIR("v", "FLOAT32", [2, 2], data=weights * 2)
+    model.tensors["bias"] = TensorIR("bias", "FLOAT32", [2], data=original_bias)
+    ranges = _calibration_ranges_for_float_activations(model)
+    ranges["y"] = TensorCalibrationRange(-1.5, 1.5, 1)
+    quantized = build_full_integer_quantized_with_int16_act_model_ir(
+        model, quant_type=quant_type, calibration_ranges=ranges,
+    )
+    _assert_litert_allocates(quantized)
+    for op in quantized.operators:
+        x, w, bias = [quantized.tensors[name] for name in op.inputs]
+        scales = x.quantization.scale[0] * np.asarray(w.quantization.scale)
+        np.testing.assert_allclose(bias.quantization.scale, scales)
+        np.testing.assert_allclose(bias.data * scales, original_bias, atol=1e-5)
+    biases = [op.inputs[2] for op in quantized.operators]
+    assert len(set(biases)) == 3
+    assert biases[0] == biases[3]
 
 
 def test_strict_full_integer_builder_rejects_unsupported_float_op() -> None:

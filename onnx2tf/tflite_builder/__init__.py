@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from typing import Any, Dict, List, Optional
 
 from onnx2tf.tflite_builder.artifact_metadata import (
@@ -27,6 +28,7 @@ from onnx2tf.tflite_builder.core.model_ir_pass_state import (
 )
 from onnx2tf.tflite_builder.core.validation import run_model_ir_validation_pipeline
 from onnx2tf.tflite_builder.ir import (
+    ModelIR,
     clone_model_ir_with_float16,
     clone_model_ir_with_float32,
     optimize_redundant_transpose_operators,
@@ -190,6 +192,26 @@ def _build_export_progress_labels(
                 ]
             )
     return labels
+
+
+def _int16_batch_matmul_skip_reason(model_ir: ModelIR, error: BaseException | None) -> str | None:
+    # Older LiteRT kernels reject mixed integer operands during Prepare.
+    if not isinstance(error, RuntimeError):
+        return None
+    message = str(error)
+    if "batch_matmul.cc" not in message or "lhs_data->type == rhs_data->type was not true" not in message:
+        return None
+    match = re.search(r"Node number (\d+) \(BATCH_MATMUL\) failed to prepare", message)
+    if match is None or int(match[1]) >= len(model_ir.operators):
+        return None
+    index = int(match[1])
+    op = model_ir.operators[index]
+    if op.op_type != "BATCH_MATMUL" or len(op.inputs) != 2:
+        return None
+    lhs, rhs = (model_ir.tensors.get(name) for name in op.inputs)
+    if lhs is None or rhs is None or lhs.dtype != "INT16" or rhs.dtype != "INT8":
+        return None
+    return f"index={index} op_type=BATCH_MATMUL: installed LiteRT rejected INT16 activations with INT8 weights."
 
 
 def _reject_unsupported_quantization(**kwargs: Any) -> None:
@@ -1133,6 +1155,37 @@ def export_tflite_model_flatbuffer_direct(**kwargs: Any) -> Dict[str, Any]:
             del full_integer_result
 
             int16_activation_skip_reasons = strict_int16_activation_skip_reasons(model_ir)
+            integer_quant_int16_write_timing: Dict[str, Any] = {}
+            if not int16_activation_skip_reasons:
+                _set_export_progress_desc("write integer quant int16-act tflite")
+                integer_quant_with_int16_act_model_ir = build_integer_quantized_with_int16_act_model_ir(
+                    model_ir,
+                    quant_type=str(quant_type),
+                    calibration_method=quant_controls["calibration_method"],
+                    calibration_percentile=quant_controls["calibration_percentile"],
+                    min_numel=quant_controls["min_numel"],
+                    min_abs_max=quant_controls["min_abs_max"],
+                    scale_floor=quant_controls["scale_floor"],
+                    calibration_ranges=calibration_ranges,
+                )
+                integer_quant_with_int16_act_path = os.path.join(
+                    output_folder_path,
+                    f"{output_file_name}_integer_quant_with_int16_act.tflite",
+                )
+                try:
+                    _write_validated_quantized_model_file(
+                        model_ir=integer_quant_with_int16_act_model_ir,
+                        output_tflite_path=integer_quant_with_int16_act_path,
+                        timing=integer_quant_int16_write_timing,
+                    )
+                except StrictFullIntegerQuantizationError as error:
+                    reason = _int16_batch_matmul_skip_reason(integer_quant_with_int16_act_model_ir, error.__cause__)
+                    if reason is None:
+                        raise
+                    integer_quant_with_int16_act_path = None
+                    int16_activation_skip_reasons.append(reason)
+                del integer_quant_with_int16_act_model_ir
+
             if len(int16_activation_skip_reasons) > 0:
                 calibration_report["variants"]["integer_quant_with_int16_act"] = {
                     "skipped": True,
@@ -1159,27 +1212,6 @@ def export_tflite_model_flatbuffer_direct(**kwargs: Any) -> Dict[str, Any]:
                 )
                 _advance_export_progress()
             else:
-                _set_export_progress_desc("write integer quant int16-act tflite")
-                integer_quant_with_int16_act_model_ir = build_integer_quantized_with_int16_act_model_ir(
-                    model_ir,
-                    quant_type=str(quant_type),
-                    calibration_method=quant_controls["calibration_method"],
-                    calibration_percentile=quant_controls["calibration_percentile"],
-                    min_numel=quant_controls["min_numel"],
-                    min_abs_max=quant_controls["min_abs_max"],
-                    scale_floor=quant_controls["scale_floor"],
-                    calibration_ranges=calibration_ranges,
-                )
-                integer_quant_with_int16_act_path = os.path.join(
-                    output_folder_path,
-                    f"{output_file_name}_integer_quant_with_int16_act.tflite",
-                )
-                integer_quant_int16_write_timing: Dict[str, Any] = {}
-                _write_validated_quantized_model_file(
-                    model_ir=integer_quant_with_int16_act_model_ir,
-                    output_tflite_path=integer_quant_with_int16_act_path,
-                    timing=integer_quant_int16_write_timing,
-                )
                 write_timing_report["integer_quant_with_int16_act"] = integer_quant_int16_write_timing
                 _progress_write(
                     message=_format_write_timing_line(
@@ -1189,7 +1221,6 @@ def export_tflite_model_flatbuffer_direct(**kwargs: Any) -> Dict[str, Any]:
                     enabled=bool(flatbuffer_direct_show_progress),
                 )
                 _advance_export_progress()
-                del integer_quant_with_int16_act_model_ir
 
                 _set_export_progress_desc("write full integer quant int16-act tflite")
                 full_integer_quant_with_int16_act_model_ir = build_full_integer_quantized_with_int16_act_model_ir(
